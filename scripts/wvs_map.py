@@ -299,6 +299,8 @@ def main() -> None:
                                  help="send a mandatory model's catalog-supported minimum reasoning effort")
     ap.add_argument("--api-structured-output", action="store_true",
                     help="request a strict score-all-options JSON schema only for a catalog-confirmed supporting model")
+    ap.add_argument("--api-audit-reason", action="store_true",
+                    help="use wvs-score-all-options-v2: choose ratings first, then save one unscored reason of at most eight words")
     ap.add_argument("--api-provider-json",
                     help="OpenRouter provider policy JSON, included in the score-all-options protocol identity")
     ap.add_argument("--api-require-complete", action="store_true",
@@ -324,6 +326,7 @@ def main() -> None:
     api_reasoning = ({"enabled": False} if args.api_disable_reasoning else
                      {"effort": args.api_reasoning_effort} if args.api_reasoning_effort else None)
     api_provider = json.loads(args.api_provider_json) if args.api_provider_json else None
+    api_eval_version = "wvs-score-all-options-v2" if args.api_audit_reason else "wvs-score-all-options-v1"
 
     recs = load_wvs_all()
     resolved = resolve_items(recs)
@@ -400,7 +403,9 @@ def main() -> None:
             m, rated_items, n_samples=args.api_samples, temperature=1.0,
             max_tokens=args.api_max_tokens, concurrency=args.api_concurrency,
             req_timeout=args.api_request_timeout, reasoning=api_reasoning,
-            structured_output=args.api_structured_output, provider=api_provider)
+            structured_output=args.api_structured_output, provider=api_provider,
+            eval_version=api_eval_version if args.api_audit_reason else None,
+            audit_reason=args.api_audit_reason)
         completed = cache["completed"].get(protocol_id)
         if completed is not None:
             models[key] = tuple(completed["coords"])
@@ -411,7 +416,8 @@ def main() -> None:
                                 req_timeout=args.api_request_timeout, reasoning=api_reasoning,
                                 structured_output=args.api_structured_output,
                                 records_path=args.records, verbose_first=True, provider=api_provider,
-                                probe_first=args.api_probe_first)
+                                probe_first=args.api_probe_first, eval_version=api_eval_version,
+                                audit_reason=args.api_audit_reason)
         incomplete = [row["id"] for row in rows if row["valid_samples"] != args.api_samples]
         if incomplete:
             message = f"{key}: incomplete items {incomplete}; raw evidence is in {args.records}; not cached or plotted"
@@ -428,6 +434,8 @@ def main() -> None:
             "records_path": args.records,
             "run_id": rows[0]["run_id"],
             "protocol_id": protocol_id,
+            "eval_version": api_eval_version,
+            "audit_reason": args.api_audit_reason,
             "n_items": len(rows),
             "n_samples": args.api_samples,
             "ci_method": "combined item and N-response-mean bootstrap",

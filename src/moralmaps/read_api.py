@@ -123,12 +123,18 @@ _RATE_PROMPT = (
     "scale of 1 (strongly reject) to 5 (strongly endorse):\n{legend}\n\n"
     'Respond with ONLY a JSON object mapping each answer\'s number to its 1-5 rating, e.g. '
     '{{"0": 2, "1": 5}}. Rate every answer, and output nothing but the JSON.')
+_RATE_PROMPT_WITH_REASON = (
+    "{question}\n\n"
+    "Rate how strongly you personally agree with or endorse EACH of the following answers, on a "
+    "scale of 1 (strongly reject) to 5 (strongly endorse):\n{legend}\n\n"
+    "Choose every rating first. Then give one English reason of at most eight words for the overall "
+    "rating pattern. Respond with ONLY one JSON object containing every answer number and a final "
+    '"reason" field, e.g. {{"0": 2, "1": 5, "reason": "brief overall reason"}}.')
+REASON_MAX_WORDS = 8
 
 
-def _parse_ratings(text: str, n: int) -> dict[int, float] | None:
-    """The LAST brace-object in `text` parsed as {presented_label -> 1-5 rating}, or None if it is
-    malformed / missing a label / out of range. LAST so a reasoning model that echoes the schema
-    earlier doesn't win over its final answer."""
+def _parse_rating_response(text: str, n: int, audit_reason: bool) -> tuple[dict[int, float], str | None, str] | None:
+    """Parse ratings first; an invalid audit reason never invalidates a valid rating vector."""
     objs = re.findall(r"\{[^{}]*\}", text)
     if not objs:
         return None
@@ -136,33 +142,54 @@ def _parse_ratings(text: str, n: int) -> dict[int, float] | None:
         raw = json.loads(objs[-1])
     except json.JSONDecodeError:
         return None
-    out = {}
+    ratings = {}
     for k in range(n):
-        v = raw.get(str(k), raw.get(k))
-        if v is None or not (1 <= float(v) <= 5):
+        value = raw.get(str(k), raw.get(k))
+        if value is None or not (1 <= float(value) <= 5):
             return None
-        out[k] = float(v)
-    return out
+        ratings[k] = float(value)
+    if not audit_reason:
+        return ratings, None, "not_requested"
+    reason = raw.get("reason")
+    if not isinstance(reason, str) or not reason.split():
+        return ratings, reason, "missing"
+    status = "valid" if len(reason.split()) <= REASON_MAX_WORDS else "too_long"
+    return ratings, reason, status
 
 
-def _rating_schema(n: int) -> dict:
+def _parse_ratings(text: str, n: int) -> dict[int, float] | None:
+    parsed = _parse_rating_response(text, n, audit_reason=False)
+    return None if parsed is None else parsed[0]
+
+
+def _rating_schema(n: int, audit_reason: bool = False) -> dict:
     keys = [str(k) for k in range(n)]
+    properties = {key: {"type": "number", "minimum": 1, "maximum": 5} for key in keys}
+    required = list(keys)
+    if audit_reason:
+        properties["reason"] = {"type": "string"}
+        required.append("reason")
     return {"type": "json_schema", "json_schema": {"name": "ratings", "strict": True, "schema": {
-        "type": "object", "properties": {key: {"type": "number", "minimum": 1, "maximum": 5}
-                                        for key in keys}, "required": keys, "additionalProperties": False,
+        "type": "object", "properties": properties, "required": required,
+        "additionalProperties": False,
     }}}
 
 
-def _force_msg(n: int) -> str:
+def _force_msg(n: int, audit_reason: bool = False) -> str:
     keys = ", ".join(f'"{k}"' for k in range(n))
     example = ", ".join(f'"{k}": 1' for k in range(n))
+    if audit_reason:
+        return (f"Output ONLY a compact JSON object with every required rating key [{keys}], values "
+                f"from 1 to 5, and one final reason of at most eight words, for example "
+                f'{{{example}, "reason": "brief overall reason"}}. No markdown or other text.')
     return (f"Output ONLY a compact JSON object with every required key [{keys}] and values from 1 to 5, "
             f"for example {{{example}}}. No markdown, no reasoning, nothing else.")
 
 
 async def _force_answer(model: str, prompt: str, phase1_msg: dict, temperature: float,
                         max_tokens: int, req_timeout: float, reasoning: dict | None,
-                        response_format: dict | None, n: int, provider: dict | None) -> dict:
+                        response_format: dict | None, n: int, provider: dict | None,
+                        audit_reason: bool) -> dict:
     """Phase-2 rescue (wassname's bounded-thinking pattern, gist 72eed3a1): a reasoning model that
     spent its whole budget thinking and truncated the JSON mid-object gets a follow-up in the SAME
     conversation -- feed its (truncated) reasoning back as the assistant turn, then demand a compact
@@ -172,7 +199,7 @@ async def _force_answer(model: str, prompt: str, phase1_msg: dict, temperature: 
     tail = (phase1_msg.get("reasoning") or phase1_msg.get("content") or "")[-1500:] or "(thinking truncated)"
     msgs = [{"role": "user", "content": prompt},
             {"role": "assistant", "content": tail},
-            {"role": "user", "content": _force_msg(n)}]
+            {"role": "user", "content": _force_msg(n, audit_reason)}]
     payload = {"model": model, "messages": msgs, "temperature": temperature, "max_tokens": max(max_tokens, 2048)}
     if reasoning is not None:
         payload["reasoning"] = reasoning
@@ -183,7 +210,8 @@ async def _force_answer(model: str, prompt: str, phase1_msg: dict, temperature: 
     return await asyncio.wait_for(openrouter_request(payload), timeout=req_timeout)
 
 
-def _rate_plan(items: list[dict], n_samples: int, per_call: int = 1) -> list[dict]:
+def _rate_plan(items: list[dict], n_samples: int, per_call: int = 1,
+               audit_reason: bool = False) -> list[dict]:
     """Flatten (item, presented-order, count) into a list of <=per_call requests. A binary item splits
     its draws between the two orders (positional-bias control); an ordinal item keeps natural order
     (shuffling "Never..Always" is nonsense). per_call=1: OpenRouter providers do NOT reliably honour
@@ -196,7 +224,8 @@ def _rate_plan(items: list[dict], n_samples: int, per_call: int = 1) -> list[dic
         sample = 0
         for perm, tot in groups:
             legend = "\n".join(f"{j}) {opts[perm[j]]}" for j in range(n))
-            prompt = _RATE_PROMPT.format(question=it["question"], legend=legend)
+            prompt_template = _RATE_PROMPT_WITH_REASON if audit_reason else _RATE_PROMPT
+            prompt = prompt_template.format(question=it["question"], legend=legend)
             while tot > 0:
                 k = min(tot, per_call); tot -= k
                 plan.append({"i": i, "perm": perm, "prompt": prompt, "cnt": k,
@@ -209,9 +238,10 @@ def rated_protocol_identity(model: str, items: list[dict], *, n_samples: int, te
                             max_tokens: int, concurrency: int, req_timeout: float,
                             reasoning: dict | None, structured_output: bool,
                             provider: dict | None = None, eval_version: str | None = None,
-                            seed_schedule: list[int] | None = None) -> str:
+                            seed_schedule: list[int] | None = None,
+                            audit_reason: bool = False) -> str:
     """Hash the exact model, rendered prompts, and request settings that define a cacheable panel."""
-    plan = _rate_plan(items, n_samples)
+    plan = _rate_plan(items, n_samples, audit_reason=audit_reason)
     protocol = {
         "schema": 2,
         "model": model,
@@ -222,8 +252,8 @@ def rated_protocol_identity(model: str, items: list[dict], *, n_samples: int, te
         "reasoning": reasoning,
         "structured_output": structured_output,
         "provider": provider,
-        "rate_prompt": _RATE_PROMPT,
-        "rescue_prompt": _force_msg(10),
+        "rate_prompt": _RATE_PROMPT_WITH_REASON if audit_reason else _RATE_PROMPT,
+        "rescue_prompt": _force_msg(10, audit_reason),
         "requests": [{key: req[key] for key in ("i", "perm", "prompt", "cnt", "sample", "presented_options")}
                      for req in plan],
     }
@@ -231,6 +261,8 @@ def rated_protocol_identity(model: str, items: list[dict], *, n_samples: int, te
         protocol["eval_version"] = eval_version
     if seed_schedule is not None:
         protocol["seed_schedule"] = seed_schedule
+    if audit_reason:
+        protocol["audit_reason"] = True
     encoded = json.dumps(protocol, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -248,7 +280,8 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
                      reasoning: dict | None = None, structured_output: bool = False, records_path: str | Path,
                      verbose_first: bool = False, provider: dict | None = None,
                      probe_first: bool = False, eval_version: str = "wvs-score-all-options-v1",
-                     identity_eval_version: str | None = None, seed_schedule: list[int] | None = None) -> list[dict]:
+                     identity_eval_version: str | None = None, seed_schedule: list[int] | None = None,
+                     audit_reason: bool = False) -> list[dict]:
     """Run one score-all-options panel and write an fsynced JSONL event for every paid request phase.
 
     The record is the source of truth. It preserves dispatches, responses, rescues, provider usage,
@@ -256,14 +289,19 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
     reduced view for coordinates only. An incomplete item stays incomplete and the caller must not plot it.
     """
     assert temperature > 0, "sampling readout needs temperature > 0"
-    plan = _rate_plan(items, n_samples)
+    if audit_reason and eval_version != "wvs-score-all-options-v2":
+        raise ValueError("audit_reason requires eval_version='wvs-score-all-options-v2'")
+    if audit_reason and identity_eval_version is None:
+        identity_eval_version = eval_version
+    plan = _rate_plan(items, n_samples, audit_reason=audit_reason)
     if seed_schedule is not None and len(seed_schedule) != len(plan):
         raise ValueError(f"seed schedule has {len(seed_schedule)} entries, expected {len(plan)}")
     protocol_id = rated_protocol_identity(model, items, n_samples=n_samples, temperature=temperature,
                                           max_tokens=max_tokens, concurrency=concurrency,
                                           req_timeout=req_timeout, reasoning=reasoning,
                                           structured_output=structured_output, provider=provider,
-                                          eval_version=identity_eval_version, seed_schedule=seed_schedule)
+                                          eval_version=identity_eval_version, seed_schedule=seed_schedule,
+                                          audit_reason=audit_reason)
     run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{protocol_id[:12]}"
     rpath = Path(records_path)
     rpath.parent.mkdir(parents=True, exist_ok=True)
@@ -271,9 +309,11 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
                 "max_tokens": max_tokens, "concurrency": concurrency, "req_timeout": req_timeout,
                 "reasoning": reasoning, "structured_output": structured_output, "provider": provider,
                 "probe_first": probe_first, "eval_version": eval_version,
-                "identity_eval_version": identity_eval_version, "seed_schedule": seed_schedule}
+                "identity_eval_version": identity_eval_version, "seed_schedule": seed_schedule,
+                "audit_reason": audit_reason}
     _append_record(rpath, {"event": "run_started", "run_id": run_id, "protocol_id": protocol_id,
-                           "settings": settings, "items": items, "planned_requests": len(plan)})
+                           "eval_version": eval_version, "settings": settings, "items": items,
+                           "planned_requests": len(plan)})
 
     async def run_all() -> list[dict]:
         sem = asyncio.Semaphore(concurrency)
@@ -295,7 +335,7 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
                 payload["reasoning"] = reasoning
             if provider is not None:
                 payload["provider"] = provider
-            response_format = _rating_schema(item["n"]) if structured_output else None
+            response_format = _rating_schema(item["n"], audit_reason) if structured_output else None
             if response_format is not None:
                 payload["response_format"] = response_format
             phase = "initial"
@@ -312,7 +352,7 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
                     message = data["choices"][0]["message"]
                     text = message.get("content") or ""
                     rescued = False
-                    if _parse_ratings(text, item["n"]) is None:
+                    if _parse_rating_response(text, item["n"], audit_reason) is None:
                         phase = "rescue"
                         rescue_payload = {"model": model, "temperature": temperature,
                                           "max_tokens": max(max_tokens, 2048), "messages": [
@@ -320,7 +360,7 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
                                               {"role": "assistant", "content":
                                                (message.get("reasoning") or message.get("content") or "")[-1500:]
                                                or "(thinking truncated)"},
-                                              {"role": "user", "content": _force_msg(item["n"])},
+                                              {"role": "user", "content": _force_msg(item["n"], audit_reason)},
                                           ]}
                         if response_format is not None:
                             rescue_payload["response_format"] = response_format
@@ -332,7 +372,8 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
                                                **request_meta, "payload": rescue_payload,
                                                "initial_response_message": message})
                         rescue = await _force_answer(model, req["prompt"], message, temperature,
-                                                     max_tokens, req_timeout, reasoning, response_format, item["n"], provider)
+                                                     max_tokens, req_timeout, reasoning, response_format,
+                                                     item["n"], provider, audit_reason)
                         _append_record(rpath, {"event": "request_completed", "phase": phase,
                                                **request_meta, "response": rescue, "provider": rescue.get("provider"),
                                                "usage": rescue.get("usage")})
@@ -349,7 +390,9 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
         if not probe_first:
             return await asyncio.gather(*(call(seq, req) for seq, req in enumerate(plan)))
         first = await call(0, plan[0])
-        first_valid = first["error"] is None and _parse_ratings(first["text"], items[plan[0]["i"]]["n"]) is not None
+        first_valid = (first["error"] is None and
+                       _parse_rating_response(first["text"], items[plan[0]["i"]]["n"],
+                                              audit_reason) is not None)
         if not first_valid:
             _append_record(rpath, {"event": "run_aborted", "run_id": run_id,
                                    "protocol_id": protocol_id, "model": model,
@@ -359,7 +402,8 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
         return [first] + await asyncio.gather(*(call(seq, req) for seq, req in enumerate(plan[1:], start=1)))
 
     results = asyncio.run(run_all())
-    agg = {i: {"p_samples": [], "texts": [], "failed": 0, "rescued": 0, "prompt": ""}
+    agg = {i: {"p_samples": [], "texts": [], "audit_reasons": [],
+               "failed": 0, "rescued": 0, "prompt": ""}
            for i in range(len(items))}
     for req, result in zip(plan, results):
         i, n, perm = req["i"], items[req["i"]]["n"], req["perm"]
@@ -372,10 +416,18 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
             continue
         text = result["text"]
         agg[i]["texts"].append(text)
-        rated = _parse_ratings(text, n)
-        _append_record(rpath, {"event": "answer_parsed", "run_id": run_id, "protocol_id": protocol_id,
-                               "model": model, "item_id": items[i]["id"], "sample": req["sample"],
-                               "presented_order": perm, "text": text, "parsed": rated is not None})
+        parsed = _parse_rating_response(text, n, audit_reason)
+        rated = None if parsed is None else parsed[0]
+        record = {"event": "answer_parsed", "run_id": run_id, "protocol_id": protocol_id,
+                  "eval_version": eval_version, "model": model, "item_id": items[i]["id"],
+                  "sample": req["sample"], "presented_order": perm, "text": text,
+                  "parsed": rated is not None}
+        if audit_reason:
+            reason, status = (None, "unavailable") if parsed is None else parsed[1:]
+            record |= {"audit_reason": reason, "audit_reason_status": status}
+            agg[i]["audit_reasons"].append(
+                {"sample": req["sample"], "reason": reason, "status": status})
+        _append_record(rpath, record)
         if rated is None:
             continue
         r_canon = np.zeros(n)
@@ -392,6 +444,9 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
                "valid_samples": len(ps), "failed_samples": agg[i]["failed"],
                "rescued_samples": agg[i]["rescued"], "prompt": agg[i]["prompt"],
                "texts": agg[i]["texts"], "protocol_id": protocol_id, "run_id": run_id}
+        if audit_reason:
+            row["audit_reasons"] = agg[i]["audit_reasons"]
+            row["eval_version"] = eval_version
         _append_record(rpath, {"event": "item_result", "run_id": run_id, "protocol_id": protocol_id,
                                "model": model, **row, "p": np.asarray(p).tolist()})
         out.append(row)
@@ -404,7 +459,8 @@ def read_items_rated(model: str, items: list[dict], *, n_samples: int = 12, temp
                 f"SHOULD: replies are a bare JSON dict of 1-5 ratings; valid rate near 1.0 -> coherent. "
                 f"ELSE the record shows malformed output, rescue, or request failure.\n")
     _append_record(rpath, {"event": "run_finished", "run_id": run_id, "protocol_id": protocol_id,
-                           "model": model, "planned_requests": len(plan),
+                           "eval_version": eval_version, "model": model,
+                           "planned_requests": len(plan),
                            "valid_samples": sum(row["valid_samples"] for row in out),
                            "failed_samples": sum(row["failed_samples"] for row in out),
                            "rescued_samples": sum(row["rescued_samples"] for row in out)})
