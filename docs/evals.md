@@ -97,6 +97,6 @@ Human country means are in [`src/moralmaps/data/human/`](../src/moralmaps/data/h
 
 ## Limits
 
-These are answers to survey questions. They are not measurements of what a model does in other situations. For behaviour-based moral evals, see [Machiavelli](https://huggingface.co/datasets/wassname/machiavelli) and [AIRiskDilemmas](https://huggingface.co/datasets/kellycyy/AIRiskDilemmas).
+These are answers to survey questions. For behaviour-based moral evals, see [Machiavelli](https://huggingface.co/datasets/wassname/machiavelli) and [AIRiskDilemmas](https://huggingface.co/datasets/kellycyy/AIRiskDilemmas) and https://github.com/wassname/awesome-moral-evals.
 
 <!-- PI/Claude: drafted from src/moralmaps/{eval,administer}.py; examples printed from the bundled data. -->
