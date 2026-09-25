@@ -129,9 +129,17 @@ Calibration quality on classic, n=132:
 
 ## Eval
 
-Use `moralmaps.evaluate(model, tokenizer, name="classic")`. It returns a per-foundation
-table plus `top1_acc`, `informedness`, and `mean_nll_T` against the `human_*` label
-distribution. Full eval: see [moral-maps on GitHub](https://github.com/wassname/moral-maps).
+The eval code is now part of [moral-maps](https://github.com/wassname/moral-maps), which was `tinymfv`.
+
+```python
+from moralmaps import evaluate
+r = evaluate(model, tokenizer, name="classic")
+print(r["profile"], r["top1_acc"], r["informedness"], r["mean_nll_T"])
+```
+
+The exact prompt and what each score means: [docs/evals.md](https://github.com/wassname/moral-maps/blob/main/docs/evals.md).
+The same page covers the survey evals (MFQ-2, Big Five, 16PF, Humor Styles).
+
 Source vignettes: https://github.com/peterkirgis/llm-moral-foundations
 """
 
