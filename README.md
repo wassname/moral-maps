@@ -93,6 +93,8 @@ The bundled surveys are [MFQ-2](src/moralmaps/data/surveys/mfq2/forward.json) (3
 
 MFV has 132 vignettes in `classic`, `scifi`, and `ai-actor` versions, each from self and other perspectives. The rewritten versions inherit the classic human labels. WVS questions are loaded from GlobalOpinionQA at runtime.
 
+To use these as evals, with example questions and what each score means, see [docs/evals.md](docs/evals.md).
+
 <details>
 <summary>Development and plot reproduction</summary>
 
