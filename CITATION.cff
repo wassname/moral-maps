@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use moralmaps in your research, please cite it as below."
+type: software
+title: "moralmaps: moral and value maps for LLMs"
+authors:
+  - family-names: Clark
+    given-names: Michael J.
+    alias: wassname
+    affiliation: "AI Safety ANZ"
+    orcid: "https://orcid.org/0009-0008-9023-8720"
+repository-code: "https://github.com/wassname/moral-maps"
+url: "https://wassname.github.io/moral-maps/"
+license: MIT
+abstract: "Maps LLM responses to human psychological and anthropological value surveys alongside human societies, supporting model comparison and activation-steering evaluation."
+keywords:
+  - ai-alignment
+  - moral-foundations
+  - world-values-survey
+  - llm-evaluation
